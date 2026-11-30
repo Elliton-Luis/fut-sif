@@ -110,7 +110,6 @@
   const resultScreen = $('result-screen'), resultReplay = $('result-replay'), resultRoster = $('result-roster');
   const bracketScreen = $('bracket-screen'), bracketNext = $('bracket-next'), bracketExit = $('bracket-exit');
   const highlightBar = $('highlight-bar'), highlightLabel = $('highlight-label'), highlightSkip = $('highlight-skip');
-  const penaltyHud = $('penalty-hud');
   const announcement = $('announcement'), timer = $('time'), period = $('period');
   const callout = $('play-call');
   const keeperAlerts = [$('blue-keeper'), $('orange-keeper')];
@@ -119,11 +118,11 @@
   let score = [0, 0], clock = 60, phase = 'menu', resumedPhase;
   let cpu = false, mode = 'local', sound = true, freeze = 0, shake = 0;
   const tournament = { active: false, user: 0, round: 0, rounds: [], stats: new Map(), eliminated: false, finished: false, exitRound: -1, view: 'bracket', previousSelection: null };
-  let highlight = null, shootoutState = null;
+  let highlight = null;
   let sparks = [], trail = [], trailTick = 0;
   let aim = null;
   let callTime = 0, crowdEnergy = 0, sceneTime = 0, netCooldown = 0;
-  let celebrating = null, urgent = false;
+  let celebrating = null, urgent = false, goldenGoal = false;
 
   function playCall(text, color = '#d9fc66', duration = 57) {
     callout.textContent = text;
@@ -160,7 +159,7 @@
   function updateHUD() {
     sc.forEach((node, i) => { if (node.textContent !== String(score[i])) node.textContent = score[i]; });
     const seconds = Math.ceil(clock);
-    const text = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    const text = goldenGoal ? '∞' : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
     if (timer.textContent !== text) timer.textContent = text;
     players.forEach((p, i) => {
       const aiming = aim?.owner === p;
@@ -269,16 +268,13 @@
     tournament.round++;
   }
 
-  function recordUserMatch(userGoals, rivalGoals, forcedWinner, forcedPens = null) {
+  function recordUserMatch(userGoals, rivalGoals, forcedWinner) {
     const match = currentMatch();
     if (!match || match.done) return null;
     const userIsA = match.a === tournament.user;
     const score = userIsA ? [userGoals, rivalGoals] : [rivalGoals, userGoals];
-    let pens = null, userPens = forcedPens, userWon;
-    if (userPens) {
-      pens = userIsA ? userPens : [userPens[1], userPens[0]];
-      userWon = forcedWinner !== null ? forcedWinner === 0 : userPens[0] > userPens[1];
-    } else if (forcedWinner !== null) userWon = forcedWinner === 0;
+    let pens = null, userPens = null, userWon;
+    if (forcedWinner !== null) userWon = forcedWinner === 0;
     else if (userGoals !== rivalGoals) userWon = userGoals > rivalGoals;
     else {
       userPens = shootout();
@@ -336,6 +332,7 @@
     clearCelebration();
     clearInput();
     setUrgent(false);
+    goldenGoal = false;
     score = [...match.score];
     clock = 60;
     phase = 'highlight';
@@ -393,7 +390,7 @@
   }
 
   function syncModeButtons() {
-    for (const [id, selected] of [['local', mode === 'local'], ['solo', mode === 'cpu'], ['tournament', mode === 'tournament'], ['penalties', mode === 'penalties']]) {
+    for (const [id, selected] of [['local', mode === 'local'], ['solo', mode === 'cpu'], ['tournament', mode === 'tournament']]) {
       $(id).classList.toggle('selected', selected);
       $(id).setAttribute('aria-pressed', String(selected));
     }
@@ -407,8 +404,6 @@
   function enterTournamentPhase() {
     highlight = null;
     highlightBar.hidden = true;
-    shootoutState = null;
-    penaltyHud.hidden = true;
     phase = 'tournament';
     pause.disabled = true;
     period.textContent = 'MATA-MATA';
@@ -600,8 +595,6 @@
     stopPreview();
     highlight = null;
     highlightBar.hidden = true;
-    shootoutState = null;
-    penaltyHud.hidden = true;
     resultScreen.hidden = true;
     bracketScreen.hidden = true;
     pitch.classList.remove('is-bracket');
@@ -635,6 +628,7 @@
     clearCall();
     clearCelebration();
     setUrgent(false);
+    goldenGoal = false;
     score = [0, 0];
     clock = 60;
     phase = 'kickoff';
@@ -651,7 +645,7 @@
   }
 
   function togglePause(foul = null) {
-    if (phase === 'menu' || phase === 'end' || phase === 'tournament' || phase === 'highlight' || phase === 'highlight-goal' || phase.startsWith('penalty-')) return;
+    if (phase === 'menu' || phase === 'end' || phase === 'tournament' || phase === 'highlight' || phase === 'highlight-goal') return;
     clearInput();
     if (phase === 'paused') {
       phase = resumedPhase;
@@ -659,7 +653,7 @@
       overlay.hidden = true;
       canvas.focus();
       $('pause-label').textContent = 'PAUSAR';
-      period.textContent = urgent ? 'RETA FINAL' : 'TEMPO DE JOGO';
+      period.textContent = goldenGoal ? 'GOL DE OURO' : urgent ? 'RETA FINAL' : 'TEMPO DE JOGO';
     } else {
       resumedPhase = phase;
       phase = 'paused';
@@ -674,297 +668,23 @@
     syncTouchVisibility();
   }
 
-  // ---------- Disputa de Pênaltis (3 cobranças + morte súbita) ----------
-  const penSweetMin = -.50, penSweetMax = -.12;
-
-  function penaltyScore(side) { return shootoutState.shots[side].filter(Boolean).length; }
-
-  function updatePenaltyHUD() {
-    if (!shootoutState) return;
-    const { shots, maxRounds, kicker } = shootoutState;
-    const s0 = penaltyScore(0), s1 = penaltyScore(1);
-    const total = Math.max(maxRounds, shots[0].length, shots[1].length);
-    const sudden = shots[0].length >= maxRounds && shots[1].length >= maxRounds;
-    $('pen-blue-name').textContent = cards[lineup[0]].dataset.scoreName || names[lineup[0]];
-    $('pen-orange-name').textContent = cards[lineup[1]].dataset.scoreName || names[lineup[1]];
-    $('pen-blue-score').textContent = s0;
-    $('pen-orange-score').textContent = s1;
-    $('pen-round').textContent = sudden ? 'MORTE SÚBITA!' : 'PÊNALTIS';
-    const kickerName = names[lineup[kicker]];
-    const isCpuKick = cpu && kicker === 1;
-    $('pen-hint').textContent = isCpuKick
-      ? `${kickerName} VAI BATER · DEFENDA!`
-      : `${kickerName} BATE (${kicker ? '1/2/3' : 'C/V/B'})`;
-    for (const [side, id] of [[0, 'pen-blue-dots'], [1, 'pen-orange-dots']]) {
-      const dots = [];
-      for (let i = 0; i < total; i++) {
-        const dot = document.createElement('span');
-        const res = shots[side][i];
-        dot.className = `penalty-dot${res === true ? ' is-goal' : res === false ? ' is-miss' : ''}`;
-        dots.push(dot);
-      }
-      $(id).replaceChildren(...dots);
-    }
-  }
-
-  function setupPenaltyKick() {
-    const st = shootoutState;
-    const k = st.kicker, gk = 1 - k;
-    const dir = k ? -1 : 1;
-    const spotX = k ? goalLeft + 210 : goalRight - 210;
-    const gkX = k ? goalLeft + 28 : goalRight - 28;
-    players.forEach(p => Object.assign(p, {
-      y: floor, vx: 0, vy: 0, kick: 0, kickType: 0, cooldown: 0, struck: false,
-      crouch: false, gait: 0, slapTime: 0, slapDir: 0, knockback: 0, keeperTicks: 0, keeperAnchor: null,
-    }));
-    players[k].x = spotX - dir * 44;
-    players[gk].x = gkX;
-    Object.assign(ball, { x: spotX, y: floor - radius, vx: 0, vy: 0, angle: 0, spin: 0, boost: 0, comboFlight: false, clearOf: null, clearance: 0 });
-    trail = [];
-    aim = null;
-    st.elapsed = 0;
-    st.offset = Math.random() * Math.PI * 2;
-    st.angle = -.30;
-    st.shotTimer = 0;
-    st.keeperTouched = false;
-    st.gkReactDelay = 6 + Math.random() * 9;
-    st.gkGuess = Math.random();
-    const diff = tournament.active ? tournament.round : 1;
-    st.cpuWait = 34 + Math.random() * 40;
-    const targets = diff === 0 ? [-.08, -.26, -.44, -.64] : [-.05, -.24, -.46, -.52, -.62];
-    st.cpuTarget = targets[Math.floor(Math.random() * targets.length)];
-    phase = 'penalty-aim';
-    announcement.textContent = '';
-    announcement.style.color = '';
-    clearInput();
-    updatePenaltyHUD();
-    syncTouchVisibility();
-  }
-
-  function startPenaltyShootout(standalone = false) {
-    stopPreview();
-    highlight = null;
-    highlightBar.hidden = true;
-    resultScreen.hidden = true;
-    bracketScreen.hidden = true;
-    overlay.hidden = true;
-    pitch.classList.remove('is-selecting', 'is-bracket');
-    if (standalone) {
-      applyLineup();
-      score = [0, 0];
-      sparks = [];
-      shake = 0;
-      crowdEnergy = .35;
-      netCooldown = 0;
-      yellowCards.forEach(card => { card.hidden = true; });
-      players.forEach(p => { p.recharge = 0; p.combo = 0; p.slapCount = 0; p.slapCooldown = 0; p.warned = false; p.speedScale = 1; p.jumpScale = 1; });
-      audio?.unlock();
-    }
+  function finish(expelled = null) {
     aim = null;
     clearCall();
     clearCelebration();
     setUrgent(false);
-    clock = 0;
-    pause.disabled = true;
-    period.textContent = 'PÊNALTIS';
-    shootoutState = {
-      kicker: 0, shots: [[], []], maxRounds: 3, angle: -.30, offset: 0, rate: .068,
-      elapsed: 0, cpuWait: 45, cpuTarget: -.25, shotTimer: 0, freeze: 0, keeperTouched: false,
-      gkReactDelay: 8, gkGuess: .5, baseScore: standalone ? [0, 0] : [...score], standalone,
-    };
-    penaltyHud.hidden = false;
-    canvas.focus();
-    audio?.setInPlay(true);
-    audio?.play('start');
-    playCall(standalone ? 'DISPUTA DE PÊNALTIS!' : 'EMPATE! VAI PROS PÊNALTIS!', '#d9fc66', 75);
-    updateHUD();
-    setupPenaltyKick();
-  }
-
-  function firePenaltyKick() {
-    const st = shootoutState;
-    const p = players[st.kicker];
-    const dir = st.kicker ? -1 : 1;
-    const sweet = st.angle >= penSweetMin && st.angle <= penSweetMax;
-    const power = sweet ? 37 : 33;
-    ball.vx = dir * Math.cos(st.angle) * power;
-    ball.vy = Math.sin(st.angle) * power;
-    ball.spin = dir * (st.angle < -.3 ? -.22 : .22);
-    ball.boost = 20;
-    ball.boostColor = sweet ? '188,255,121' : '255,222,100';
-    ball.clearOf = p;
-    ball.clearance = 18;
-    p.kick = 12;
-    p.kickType = st.angle < -.32 ? 2 : 1;
-    shake = 7;
-    burst(ball.x, ball.y, p.color, 24, 8);
-    audio?.play(sweet ? 'perfect' : 'high');
-    st.shotTimer = 0;
-    phase = 'penalty-shot';
-  }
-
-  function checkPenaltyWinner() {
-    const { shots, maxRounds } = shootoutState;
-    const s0 = penaltyScore(0), s1 = penaltyScore(1);
-    const t0 = shots[0].length, t1 = shots[1].length;
-    if (t0 <= maxRounds && t1 <= maxRounds) {
-      if (s0 > s1 + (maxRounds - t1)) return 0;
-      if (s1 > s0 + (maxRounds - t0)) return 1;
-      return null;
-    }
-    if (t0 === t1 && s0 !== s1) return s0 > s1 ? 0 : 1;
-    return null;
-  }
-
-  function resolvePenaltyKick(scored, label) {
-    if (!shootoutState || phase === 'penalty-result') return;
-    const st = shootoutState;
-    const k = st.kicker;
-    st.shots[k].push(scored);
-    if (st.standalone) { score[0] = penaltyScore(0); score[1] = penaltyScore(1); updateHUD(); }
-    phase = 'penalty-result';
-    st.freeze = 1.15;
-    announcement.textContent = label || (scored ? `GOL DO ${playerName(k)}!` : 'PERDEU!');
-    announcement.style.color = scored ? colors[k] : '#ff8e7b';
-    if (scored) {
-      shake = 9;
-      crowdEnergy = 1;
-      burst(ball.x, ball.y, colors[k], 50, 12);
-      confetti(colors[k]);
-      audio?.play('goal');
-    } else {
-      crowdEnergy = Math.max(crowdEnergy, .65);
-      burst(ball.x, ball.y, '#ff8e7b', 20, 6);
-      audio?.play('post');
-    }
-    updatePenaltyHUD();
-  }
-
-  function stepPenalty(dt) {
-    const st = shootoutState;
-    if (!st) return;
-    if (phase === 'penalty-result') {
-      pressed.clear();
-      st.freeze -= dt / 60;
-      if (st.freeze > 0) return;
-      const win = checkPenaltyWinner();
-      if (win !== null) {
-        const penScore = [penaltyScore(0), penaltyScore(1)];
-        const wasStandalone = st.standalone;
-        shootoutState = null;
-        penaltyHud.hidden = true;
-        if (!wasStandalone) score = [...st.baseScore];
-        finish(null, win, penScore);
-        return;
-      }
-      st.kicker = 1 - st.kicker;
-      setupPenaltyKick();
-      return;
-    }
-
-    const k = st.kicker, gk = 1 - k;
-    const dir = k ? -1 : 1;
-    const keeper = players[gk];
-    const gkMin = k ? goalLeft + 16 : goalRight - 64;
-    const gkMax = k ? goalLeft + 64 : goalRight - 16;
-
-    // Keeper movement (human or CPU)
-    let gkAction;
-    if (cpu && gk === 1) {
-      if (phase === 'penalty-shot' && st.shotTimer >= st.gkReactDelay) {
-        const headingHigh = ball.y < floor - 62 || ball.vy < -3.5;
-        const jump = headingHigh && st.gkGuess < .72;
-        const crouch = !headingHigh && st.gkGuess < .55;
-        const move = st.gkGuess < .65 ? -dir : 0;
-        gkAction = [move * .6, jump, crouch, 0, false];
-      } else gkAction = [0, false, false, 0, false];
-    } else {
-      const h = human(gk);
-      gkAction = [h[0] * .75, h[1], h[2], 0, false];
-    }
-    stepPlayer(keeper, gkAction, dt);
-    keeper.x = clamp(keeper.x, gkMin, gkMax);
-    players[k].kick = Math.max(0, players[k].kick - dt);
-
-    if (phase === 'penalty-aim') {
-      st.elapsed += dt;
-      st.angle = -.34 + Math.sin(st.offset + st.elapsed * st.rate) * .40;
-      let shoot = false;
-      if (cpu && k === 1) {
-        shoot = (st.elapsed >= st.cpuWait && Math.abs(st.angle - st.cpuTarget) < .09) || st.elapsed >= 150;
-      } else {
-        const h = human(k);
-        shoot = Boolean(h[3] || h[4]) || st.elapsed >= 180;
-      }
-      pressed.clear();
-      if (shoot) firePenaltyKick();
-      return;
-    }
-
-    if (phase === 'penalty-shot') {
-      pressed.clear();
-      st.shotTimer += dt;
-      ball.boost = Math.max(0, ball.boost - dt);
-      const prevVx = ball.vx;
-      const ballStep = dt * ballTimeScale / 2;
-      stepBall(ballStep);
-      if (phase === 'penalty-shot') stepBall(ballStep);
-      if (phase !== 'penalty-shot') return;
-      if (ball.vx * dir < -1 && prevVx * dir > 0) {
-        const nearKeeper = Math.abs(ball.x - keeper.x) < 70;
-        resolvePenaltyKick(false, nearKeeper ? `DEFENDEU ${playerName(gk)}!` : 'PRA FORA!');
-      } else if (st.shotTimer > 95 || Math.hypot(ball.vx, ball.vy) < 1.5) {
-        resolvePenaltyKick(false, 'PRA FORA!');
-      }
-    }
-  }
-
-  function drawPenaltyAim() {
-    const st = shootoutState;
-    if (!st || phase !== 'penalty-aim') return;
-    const dir = st.kicker ? -1 : 1;
-    const sweet = st.angle >= penSweetMin && st.angle <= penSweetMax;
-    const color = sweet ? '#bcff79' : '#ff9c6e';
-    ctx.save();
-    ctx.translate(ball.x, ball.y);
-    ctx.scale(dir, 1);
-    ctx.lineCap = ctx.lineJoin = 'round';
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = '#ff82746e';
-    ctx.beginPath(); ctx.arc(0, 0, 74, -.74, .06); ctx.stroke();
-    ctx.strokeStyle = '#bcff79';
-    ctx.beginPath(); ctx.arc(0, 0, 74, penSweetMin, penSweetMax); ctx.stroke();
-    ctx.rotate(st.angle);
-    for (const [ink, weight] of [['#182724', 9], [color, 5]]) {
-      line(ctx, [[18, 0], [64, 0]], ink, weight);
-      line(ctx, [[54, -9], [65, 0], [54, 9]], ink, weight);
-    }
-    ctx.restore();
-  }
-
-  function finish(expelled = null, forcedWinner = null, penScore = null) {
-    if (!expelled && forcedWinner === null && score[0] === score[1]) {
-      startPenaltyShootout(false);
-      return;
-    }
-    aim = null;
-    shootoutState = null;
-    penaltyHud.hidden = true;
-    clearCall();
-    clearCelebration();
-    setUrgent(false);
+    goldenGoal = false;
     updateHUD();
     phase = 'end';
     pause.disabled = true;
     period.textContent = 'FIM DE JOGO';
     announcement.textContent = '';
-    const winner = forcedWinner !== null ? forcedWinner
-      : expelled ? 1 - expelled.i : score[0] === score[1] ? null : Number(score[1] > score[0]);
+    const winner = expelled ? 1 - expelled.i : score[0] === score[1] ? null : Number(score[1] > score[0]);
     const loser = winner === null ? null : 1 - winner;
     let matchWinner = winner;
-    let penalties = penScore;
+    let penalties = null;
     if (tournament.active) {
-      const outcome = recordUserMatch(score[0], score[1], winner, penScore);
+      const outcome = recordUserMatch(score[0], score[1], expelled ? winner : null);
       if (outcome) {
         matchWinner = outcome.userWon ? 0 : 1;
         penalties = outcome.userPens;
@@ -1028,10 +748,6 @@
   }
 
   function goal(i) {
-    if (shootoutState) {
-      resolvePenaltyKick(i === shootoutState.kicker, i === shootoutState.kicker ? `GOL DO ${playerName(i)}!` : 'CONTRA!');
-      return;
-    }
     if (phase === 'highlight') {
       phase = 'highlight-goal';
       freeze = .45;
@@ -1053,8 +769,8 @@
     clearCelebration();
     celebrating = sc[i].parentElement;
     celebrating.classList.add('is-celebrating');
-    announcement.textContent = `GOL DO ${playerName(i)}!`;
-    announcement.style.color = colors[i];
+    announcement.textContent = goldenGoal ? `GOL DE OURO!` : `GOL DO ${playerName(i)}!`;
+    announcement.style.color = goldenGoal ? '#ffde64' : colors[i];
     shake = 9;
     crowdEnergy = 1;
     burst(ball.x, ball.y, colors[i], 55, 12);
@@ -1453,12 +1169,16 @@
       s.life -= dt;
     }
     sparks = sparks.filter(s => s.life > 0);
-    if (phase.startsWith('penalty-')) { stepPenalty(dt); return; }
     if (phase === 'goal' || phase === 'kickoff' || phase === 'highlight-goal') {
       pressed.clear();
       freeze -= dt / 60;
       if (freeze > 0) return;
       const wasHighlight = phase === 'highlight-goal';
+      if (phase === 'goal' && goldenGoal) {
+        clearCelebration();
+        finish();
+        return;
+      }
       if (phase === 'goal' || wasHighlight) {
         resetPositions(true);
         clearCelebration();
@@ -1516,23 +1236,32 @@
       if (phase === 'playing' || phase === 'highlight') stepBall(ballStep);
     }
     if (phase === 'playing') trackKeepers(dt);
-    const before = Math.ceil(clock);
-    clock = Math.max(0, clock - (isHighlight ? dt * 6 : dt) / 60);
-    const leftOnClock = Math.ceil(clock);
-    if (phase === 'playing' && leftOnClock < before && leftOnClock > 0 && leftOnClock <= 10) {
-      if (leftOnClock === 10) {
-        setUrgent(true);
-        period.textContent = 'RETA FINAL';
-        playCall('ÚLTIMOS 10 SEGUNDOS!', '#ffae86');
-        audio?.play('closing');
-      } else if (leftOnClock <= 5) audio?.play('tick');
+    if (!goldenGoal) {
+      const before = Math.ceil(clock);
+      clock = Math.max(0, clock - (isHighlight ? dt * 6 : dt) / 60);
+      const leftOnClock = Math.ceil(clock);
+      if (phase === 'playing' && leftOnClock < before && leftOnClock > 0 && leftOnClock <= 10) {
+        if (leftOnClock === 10) {
+          setUrgent(true);
+          period.textContent = 'RETA FINAL';
+          playCall('ÚLTIMOS 10 SEGUNDOS!', '#ffae86');
+          audio?.play('closing');
+        } else if (leftOnClock <= 5) audio?.play('tick');
+      }
     }
     updateHUD();
-    if (clock <= 1e-8) {
+    if (!goldenGoal && clock <= 1e-8) {
       clock = 0;
-      updateHUD();
-      if (isHighlight) endHighlight();
-      else finish();
+      if (isHighlight) { updateHUD(); endHighlight(); }
+      else if (score[0] === score[1]) {
+        goldenGoal = true;
+        setUrgent(true);
+        period.textContent = 'GOL DE OURO';
+        crowdEnergy = 1;
+        playCall('GOL DE OURO! QUEM FIZER GANHA!', '#ffde64', 95);
+        audio?.play('closing');
+        updateHUD();
+      } else { updateHUD(); finish(); }
     }
   }
 
@@ -1787,7 +1516,6 @@
     players.forEach(drawPlayer);
     drawBall();
     if (aim) drawAim();
-    if (shootoutState) drawPenaltyAim();
     for (const s of sparks) {
       ctx.globalAlpha = Math.min(1, s.life / 12);
       ctx.fillStyle = s.color;
@@ -1904,7 +1632,7 @@
   }
 
   function syncTouchVisibility() {
-    const playing = ['kickoff', 'playing', 'goal', 'penalty-aim', 'penalty-shot', 'penalty-result'].includes(phase);
+    const playing = ['kickoff', 'playing', 'goal'].includes(phase);
     $('touch').hidden = !touchDevice || mode === 'local' || !playing;
   }
 
@@ -1926,13 +1654,10 @@
     mode = next;
     cpu = next !== 'local';
     if (phase === 'menu' && !picker.hidden) {
-      play.firstChild.textContent = next === 'tournament' ? 'COMEÇAR MATA-MATA '
-        : next === 'penalties' ? 'JOGAR PÊNALTIS ' : 'JOGAR AGORA ';
+      play.firstChild.textContent = next === 'tournament' ? 'COMEÇAR MATA-MATA ' : 'JOGAR AGORA ';
       $('menu-description').textContent = next === 'tournament'
         ? 'Escolha seu craque (P1): 16 na chave, oitavas até a final.'
-        : next === 'penalties'
-          ? 'Disputa direta de pênaltis: 3 cobranças + morte súbita.'
-          : 'Mova o cursor pelo teclado para escolher seu craque.';
+        : 'Mova o cursor pelo teclado para escolher seu craque.';
     }
     syncModeButtons();
     updateOrangeLabel();
@@ -1973,15 +1698,10 @@
   play.addEventListener('click', () => {
     if (phase === 'paused') togglePause();
     else if (mode === 'tournament' && !tournament.active) startTournament();
-    else if (mode === 'penalties') startPenaltyShootout(true);
     else start();
   });
   resultReplay.addEventListener('click', () => {
-    if (!tournament.active) {
-      if (mode === 'penalties') startPenaltyShootout(true);
-      else start();
-      return;
-    }
+    if (!tournament.active) { start(); return; }
     const lastRound = tournament.finished ? tournament.rounds.length - 1 : Math.max(0, tournament.round - 1);
     const clip = pickHighlightMatch(lastRound);
     if (clip) startHighlight(clip, lastRound, 'bracket');
@@ -1999,7 +1719,6 @@
   $('local').addEventListener('click', () => setCPU(false));
   $('solo').addEventListener('click', () => setCPU(true));
   $('tournament').addEventListener('click', () => setMode('tournament'));
-  $('penalties').addEventListener('click', () => setMode('penalties'));
   $('sound').addEventListener('click', () => {
     sound = !sound;
     $('sound').setAttribute('aria-pressed', String(sound));
@@ -2041,7 +1760,7 @@
     if (key === 'KeyQ' || (selecting && key === 'KeyT')) {
       e.preventDefault();
       if (!e.repeat) key === 'KeyQ' ? $('sound').click()
-        : setMode(mode === 'local' ? 'cpu' : mode === 'cpu' ? 'tournament' : mode === 'tournament' ? 'penalties' : touchDevice ? 'cpu' : 'local');
+        : setMode(mode === 'local' ? 'cpu' : mode === 'cpu' ? 'tournament' : touchDevice ? 'cpu' : 'local');
       return;
     }
     if ((key === 'Enter' || key === 'NumpadEnter') && (selecting || phase === 'paused') && !e.target?.closest?.('button')) {
@@ -2114,7 +1833,7 @@
       button.textContent = label;
       button.setAttribute('aria-label', description);
       button.addEventListener('pointerdown', e => {
-        if (phase !== 'playing' && phase !== 'penalty-aim' && phase !== 'penalty-shot') return;
+        if (phase !== 'playing') return;
         e.preventDefault();
         try { button.setPointerCapture(e.pointerId); } catch {}
         if (action === 'slap') {
@@ -2149,7 +1868,7 @@
       knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
     };
     base.addEventListener('pointerdown', e => {
-      if (phase !== 'playing' && phase !== 'penalty-aim' && phase !== 'penalty-shot') return;
+      if (phase !== 'playing') return;
       e.preventDefault();
       touchStick.pointer = e.pointerId;
       try { base.setPointerCapture(e.pointerId); } catch {}
