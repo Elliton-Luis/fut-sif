@@ -7,6 +7,7 @@
   <title>Cabeça de Bola — Futebol Arcade</title>
   <link rel="stylesheet" href="style.css">
   <script src="audio.js" defer></script>
+  <script src="online.js" defer></script>
   <script src="game.js" defer></script>
 </head>
 <body>
@@ -146,6 +147,22 @@
               <button id="local" class="selected" aria-pressed="true" type="button">2 JOGADORES</button>
               <button id="solo" aria-pressed="false" type="button">VS. CPU</button>
               <button id="tournament" aria-pressed="false" type="button">MATA MATA</button>
+              <button id="online" aria-pressed="false" type="button">ONLINE</button>
+            </div>
+            <div class="online-panel" id="online-panel" hidden>
+              <div class="online-row">
+                <button id="online-create" class="utility" type="button">CRIAR SALA</button>
+                <div class="online-join">
+                  <input id="online-code-input" type="text" maxlength="4" placeholder="CÓDIGO" autocomplete="off" spellcheck="false" aria-label="Código da sala">
+                  <button id="online-join-btn" class="utility" type="button">ENTRAR</button>
+                </div>
+              </div>
+              <div class="online-room" id="online-room" hidden>
+                <span>SALA: <strong id="online-room-code">----</strong></span>
+                <button id="online-copy" class="utility" type="button">COPIAR LINK</button>
+                <button id="online-leave" class="utility" type="button">SAIR</button>
+              </div>
+              <p class="online-status" id="online-status" role="status" aria-live="polite">Crie uma sala ou digite o código de um amigo (P2P direto).</p>
             </div>
             <p id="mode-notice" class="mode-notice" role="status" aria-live="polite" hidden></p>
             <button class="play" id="play" type="button">JOGAR AGORA <span aria-hidden="true">▶</span></button>
@@ -190,6 +207,7 @@
         </section>
       </div>
       <div class="gamebar"><div class="game-actions">
+        <span id="online-ping" class="online-ping" hidden>● P2P</span>
         <button id="pause" class="utility" type="button" disabled><span aria-hidden="true">Ⅱ</span> <span id="pause-label">PAUSAR</span> <kbd>P</kbd></button>
         <button id="sound" class="utility" aria-pressed="true" type="button" title="Ligar ou desligar o som (Q)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z M16 9a4 4 0 0 1 0 6 M18 6a8 8 0 0 1 0 12"/></svg><span>SOM LIGADO</span></button>
         <button id="fullscreen" class="utility" type="button" aria-pressed="false" title="Tela cheia (F)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg><span id="fullscreen-label">TELA CHEIA</span> <kbd>F</kbd></button>

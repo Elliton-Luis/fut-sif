@@ -22,7 +22,20 @@
     picker.append(slot);
   }
   const rosterSlots = [...picker.children];
-  const audio = window.arenaSound;
+  const net = window.arenaOnline;
+  const netState = { seqOut: 0, seqIn: 0, guestIn: [0, false, false, 0, false], guestSlap: false, pendingSfx: [] };
+  const isOnlineHost = () => mode === 'online' && Boolean(net?.connected && net.role === 'host');
+  const isOnlineGuest = () => mode === 'online' && Boolean(net?.connected && net.role === 'guest');
+  const rawAudio = window.arenaSound;
+  const audio = rawAudio ? {
+    unlock: () => rawAudio.unlock(),
+    setEnabled: v => rawAudio.setEnabled(v),
+    setInPlay: v => rawAudio.setInPlay(v),
+    play(name, strength) {
+      rawAudio.play(name, strength);
+      if (isOnlineHost()) netState.pendingSfx.push(strength === undefined ? [name] : [name, strength]);
+    },
+  } : null;
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const W = canvas.width, H = canvas.height, floor = 355, crossbar = 231;
   const goalLeft = 77, goalRight = W - goalLeft, radius = 14, playerScale = .9;
@@ -110,6 +123,8 @@
   const resultScreen = $('result-screen'), resultReplay = $('result-replay'), resultRoster = $('result-roster');
   const bracketScreen = $('bracket-screen'), bracketNext = $('bracket-next'), bracketExit = $('bracket-exit');
   const highlightBar = $('highlight-bar'), highlightLabel = $('highlight-label'), highlightSkip = $('highlight-skip');
+  const onlinePanel = $('online-panel'), onlineRoom = $('online-room'), onlineStatus = $('online-status');
+  const onlinePing = $('online-ping'), onlineCodeInput = $('online-code-input');
   const announcement = $('announcement'), timer = $('time'), period = $('period');
   const callout = $('play-call');
   const keeperAlerts = [$('blue-keeper'), $('orange-keeper')];
@@ -390,10 +405,11 @@
   }
 
   function syncModeButtons() {
-    for (const [id, selected] of [['local', mode === 'local'], ['solo', mode === 'cpu'], ['tournament', mode === 'tournament']]) {
+    for (const [id, selected] of [['local', mode === 'local'], ['solo', mode === 'cpu'], ['tournament', mode === 'tournament'], ['online', mode === 'online']]) {
       $(id).classList.toggle('selected', selected);
       $(id).setAttribute('aria-pressed', String(selected));
     }
+    onlinePanel.hidden = mode !== 'online' || picker.hidden;
   }
 
   function syncResultButtons() {
@@ -571,6 +587,7 @@
     $('menu-description').textContent = description;
     $('menu-kicker').textContent = kicker;
     $('modes').hidden = !modes;
+    onlinePanel.hidden = !modes || mode !== 'online';
     picker.hidden = !modes;
     rosterPreview.hidden = !modes;
     keyboardGuide.hidden = !modes;
@@ -642,10 +659,17 @@
     announcement.style.color = '';
     updateHUD();
     syncTouchVisibility();
+    if (isOnlineHost()) {
+      netState.seqOut = 0;
+      netState.guestIn = [0, false, false, 0, false];
+      netState.guestSlap = false;
+      netState.pendingSfx.length = 0;
+      net.send({ t: 'start', lineup: [...lineup] });
+    }
   }
 
   function togglePause(foul = null) {
-    if (phase === 'menu' || phase === 'end' || phase === 'tournament' || phase === 'highlight' || phase === 'highlight-goal') return;
+    if (phase === 'menu' || phase === 'end' || phase === 'tournament' || phase === 'highlight' || phase === 'highlight-goal' || isOnlineGuest()) return;
     clearInput();
     if (phase === 'paused') {
       phase = resumedPhase;
@@ -706,6 +730,9 @@
     resultScreen.hidden = false;
     audio?.play('finish');
     audio?.setInPlay(false);
+    if (isOnlineHost()) {
+      net.send({ t: 'end', sc: [...score], exp: expelled ? expelled.i : null });
+    }
     syncResultButtons();
     syncTouchVisibility();
   }
@@ -1169,6 +1196,7 @@
       s.life -= dt;
     }
     sparks = sparks.filter(s => s.life > 0);
+    if (isOnlineGuest()) { stepOnlineGuest(dt); return; }
     if (phase === 'goal' || phase === 'kickoff' || phase === 'highlight-goal') {
       pressed.clear();
       freeze -= dt / 60;
@@ -1195,7 +1223,13 @@
     const isHighlight = phase === 'highlight';
     const simDt = isHighlight ? dt * 1.4 : dt;
     if (isHighlight) crowdEnergy = Math.max(crowdEnergy, .6);
-    const actions = isHighlight ? [aiHighlight(players[0]), aiHighlight(players[1])] : [human(0), cpu ? ai(players[1]) : human(1)];
+    const actions = isHighlight ? [aiHighlight(players[0]), aiHighlight(players[1])]
+      : isOnlineHost() ? [human(0), consumeGuestAction()]
+        : [human(0), cpu ? ai(players[1]) : human(1)];
+    if (isOnlineHost() && netState.guestSlap) {
+      netState.guestSlap = false;
+      if (phase === 'playing') slap(players[1]);
+    }
     players.forEach(p => {
       p.slapTime = Math.max(0, p.slapTime - simDt);
       p.slapCooldown = Math.max(0, p.slapCooldown - simDt);
@@ -1618,6 +1652,7 @@
       selection[side] = next;
       if (phase === 'menu') applyLineup();
       showCharacterQuote(next);
+      if (mode === 'online' && net?.connected) net.send({ t: 'pick', char: next });
     }
     revealCursor(side);
     updatePicker();
@@ -1651,14 +1686,20 @@
       showModeNotice();
       return;
     }
+    if (mode === 'online' && next !== 'online') net?.disconnect();
     mode = next;
-    cpu = next !== 'local';
+    cpu = next === 'cpu' || next === 'tournament';
     if (phase === 'menu' && !picker.hidden) {
-      play.firstChild.textContent = next === 'tournament' ? 'COMEÇAR MATA-MATA ' : 'JOGAR AGORA ';
+      play.firstChild.textContent = next === 'tournament' ? 'COMEÇAR MATA-MATA '
+        : next === 'online' ? (isOnlineHost() ? 'JOGAR ONLINE ' : isOnlineGuest() ? 'AGUARDANDO HOST ' : 'CONECTE UMA SALA ')
+          : 'JOGAR AGORA ';
       $('menu-description').textContent = next === 'tournament'
         ? 'Escolha seu craque (P1): 16 na chave, oitavas até a final.'
-        : 'Mova o cursor pelo teclado para escolher seu craque.';
+        : next === 'online'
+          ? 'P2P direto sem servidor intermediário: crie uma sala ou entre com o código.'
+          : 'Mova o cursor pelo teclado para escolher seu craque.';
     }
+    play.disabled = next === 'online' && !isOnlineHost();
     syncModeButtons();
     updateOrangeLabel();
     $('orange-controls').classList.toggle('cpu', cpu);
@@ -1697,10 +1738,12 @@
 
   play.addEventListener('click', () => {
     if (phase === 'paused') togglePause();
+    else if (mode === 'online' && !isOnlineHost()) return;
     else if (mode === 'tournament' && !tournament.active) startTournament();
     else start();
   });
   resultReplay.addEventListener('click', () => {
+    if (isOnlineGuest()) return;
     if (!tournament.active) { start(); return; }
     const lastRound = tournament.finished ? tournament.rounds.length - 1 : Math.max(0, tournament.round - 1);
     const clip = pickHighlightMatch(lastRound);
@@ -1719,6 +1762,7 @@
   $('local').addEventListener('click', () => setCPU(false));
   $('solo').addEventListener('click', () => setCPU(true));
   $('tournament').addEventListener('click', () => setMode('tournament'));
+  $('online').addEventListener('click', () => setMode('online'));
   $('sound').addEventListener('click', () => {
     sound = !sound;
     $('sound').setAttribute('aria-pressed', String(sound));
@@ -1727,6 +1771,13 @@
     if (!sound) stopPreview();
   });
   window.addEventListener('keydown', e => {
+    if (e.target?.tagName === 'INPUT') {
+      if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        $('online-join-btn').click();
+      }
+      return;
+    }
     const key = aliases[e.code] || e.code;
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (key === 'KeyF') {
@@ -1760,7 +1811,7 @@
     if (key === 'KeyQ' || (selecting && key === 'KeyT')) {
       e.preventDefault();
       if (!e.repeat) key === 'KeyQ' ? $('sound').click()
-        : setMode(mode === 'local' ? 'cpu' : mode === 'cpu' ? 'tournament' : touchDevice ? 'cpu' : 'local');
+        : setMode(mode === 'local' ? 'cpu' : mode === 'cpu' ? 'tournament' : mode === 'tournament' ? 'online' : touchDevice ? 'cpu' : 'local');
       return;
     }
     if ((key === 'Enter' || key === 'NumpadEnter') && (selecting || phase === 'paused') && !e.target?.closest?.('button')) {
@@ -1774,7 +1825,10 @@
       e.preventDefault();
       if (document.activeElement?.matches('button')) picker.focus({ preventScroll: true });
       const [rawSide, action] = binding;
-      const side = mode === 'tournament' ? 0 : rawSide;
+      const side = mode === 'tournament' ? 0
+        : isOnlineHost() ? 0
+          : isOnlineGuest() ? 1
+            : rawSide;
       if (action < 4) moveCursor(side, action);
       else if (!e.repeat) speakCharacter(selection[side]);
       return;
@@ -1784,8 +1838,10 @@
     if (key === 'KeyP') { if (!e.repeat) togglePause(); return; }
     if (phase === 'paused') return;
     if (slapKeys.has(key)) {
-      const side = slapKeys.get(key);
-      if (phase === 'playing' && !(side === 1 && cpu) && !held.has(key) && !e.repeat) slap(players[side]);
+      const side = isOnlineGuest() ? 1 : slapKeys.get(key);
+      if (isOnlineGuest()) {
+        if (phase === 'playing' && !held.has(key) && !e.repeat) net.send({ t: 'slap' });
+      } else if (phase === 'playing' && !(side === 1 && cpu) && !held.has(key) && !e.repeat) slap(players[side]);
       held.add(key);
       return;
     }
@@ -1795,7 +1851,7 @@
   window.addEventListener('keyup', e => held.delete(aliases[e.code] || e.code));
   window.addEventListener('blur', () => {
     clearInput();
-    if (!changingFullscreen && ['playing', 'kickoff', 'goal'].includes(phase)) togglePause();
+    if (!changingFullscreen && mode !== 'online' && ['playing', 'kickoff', 'goal'].includes(phase)) togglePause();
   });
 
   function buildTouchControls() {
@@ -1837,7 +1893,8 @@
         e.preventDefault();
         try { button.setPointerCapture(e.pointerId); } catch {}
         if (action === 'slap') {
-          slap(players[0]);
+          if (isOnlineGuest()) net.send({ t: 'slap' });
+          else slap(players[0]);
           return;
         }
         pointers.set(e.pointerId, key);
@@ -1888,6 +1945,258 @@
     }
   }
 
+  // ---------- Online P2P (WebRTC UDP + predição local + reconciliação suave) ----------
+  function consumeGuestAction() {
+    const g = netState.guestIn;
+    const out = [g[0], g[1], g[2], g[3], g[4]];
+    g[1] = false; g[3] = 0; g[4] = false;
+    return out;
+  }
+
+  function readLocalGuestAction() {
+    const a = human(0), b = human(1);
+    return [
+      Math.abs(a[0]) >= Math.abs(b[0]) ? a[0] : b[0],
+      a[1] || b[1],
+      a[2] || b[2],
+      a[3] || b[3],
+      a[4] || b[4],
+    ];
+  }
+
+  function sendGuestInput(action) {
+    if (!isOnlineGuest()) return;
+    if (phase !== 'playing' && phase !== 'kickoff' && phase !== 'goal') return;
+    net.send({ t: 'in', q: ++netState.seqOut, d: +action[0].toFixed(2), j: action[1] ? 1 : 0, c: action[2] ? 1 : 0, k: action[3], s: action[4] ? 1 : 0 });
+  }
+
+  function sendOnlineState() {
+    if (!isOnlineHost()) return;
+    if (phase !== 'playing' && phase !== 'kickoff' && phase !== 'goal') return;
+    net.send({
+      t: 'st', q: ++netState.seqOut, ph: phase, cl: +clock.toFixed(2), gg: goldenGoal ? 1 : 0,
+      sc: [score[0], score[1]], sh: +shake.toFixed(1), ce: +crowdEnergy.toFixed(2),
+      an: announcement.textContent, ac: announcement.style.color,
+      ca: callTime > 0 ? [callout.textContent, callout.style.color] : null,
+      p: players.map(p => [
+        +p.x.toFixed(1), +p.y.toFixed(1), +p.vx.toFixed(2), +p.vy.toFixed(2),
+        +p.kick.toFixed(1), p.kickType, p.crouch ? 1 : 0, +p.gait.toFixed(2),
+        +p.slapTime.toFixed(1), p.slapDir, Math.round(p.recharge), p.combo, p.warned ? 1 : 0,
+      ]),
+      b: [
+        +ball.x.toFixed(1), +ball.y.toFixed(1), +ball.vx.toFixed(2), +ball.vy.toFixed(2),
+        +ball.angle.toFixed(2), +ball.spin.toFixed(3), Math.round(ball.boost), ball.boostColor || '', ball.comboFlight ? 1 : 0,
+      ],
+      ai: aim ? [aim.owner.i, +aim.angle.toFixed(3), aim.green ? 1 : 0, Math.round(aim.elapsed)] : null,
+      sfx: netState.pendingSfx.length ? netState.pendingSfx.splice(0) : null,
+    });
+  }
+
+  function blendPos(cur, target, factor) {
+    return Math.abs(target - cur) > 90 ? target : cur + (target - cur) * factor;
+  }
+
+  function applyOnlineState(msg) {
+    if (msg.q <= netState.seqIn) return;
+    netState.seqIn = msg.q;
+    const prevScore = [score[0], score[1]];
+    phase = msg.ph;
+    clock = msg.cl;
+    goldenGoal = Boolean(msg.gg);
+    score = [msg.sc[0], msg.sc[1]];
+    shake = Math.max(shake, msg.sh || 0);
+    crowdEnergy = msg.ce || 0;
+    announcement.textContent = msg.an || '';
+    announcement.style.color = msg.ac || '';
+    if (msg.ca) { callout.textContent = msg.ca[0]; callout.style.color = msg.ca[1]; callout.hidden = false; callTime = 18; }
+    else if (callTime <= 0) callout.hidden = true;
+    period.textContent = goldenGoal ? 'GOL DE OURO' : clock <= 10 ? 'RETA FINAL' : 'TEMPO DE JOGO';
+    setUrgent(goldenGoal || (clock > 0 && clock <= 10));
+
+    msg.p.forEach((d, i) => {
+      const p = players[i];
+      const f = i === 1 ? .42 : .58;
+      p.x = blendPos(p.x, d[0], f);
+      p.y = blendPos(p.y, d[1], f);
+      p.vx = d[2]; p.vy = d[3]; p.kick = d[4]; p.kickType = d[5];
+      p.crouch = Boolean(d[6]); p.gait = d[7]; p.slapTime = d[8]; p.slapDir = d[9];
+      p.recharge = d[10]; p.combo = d[11]; p.warned = Boolean(d[12]);
+      yellowCards[i].hidden = !p.warned;
+    });
+
+    const b = msg.b;
+    ball.x = blendPos(ball.x, b[0], .62);
+    ball.y = blendPos(ball.y, b[1], .62);
+    ball.vx = b[2]; ball.vy = b[3]; ball.angle = b[4]; ball.spin = b[5];
+    ball.boost = b[6]; ball.boostColor = b[7]; ball.comboFlight = Boolean(b[8]);
+
+    aim = msg.ai ? { owner: players[msg.ai[0]], angle: msg.ai[1], green: Boolean(msg.ai[2]), elapsed: msg.ai[3] } : null;
+
+    if (score[0] > prevScore[0]) { burst(ball.x, ball.y, colors[0], 45, 11); confetti(colors[0]); }
+    if (score[1] > prevScore[1]) { burst(ball.x, ball.y, colors[1], 45, 11); confetti(colors[1]); }
+    if (msg.sfx) msg.sfx.forEach(([name, strength]) => rawAudio?.play(name, strength));
+    updateHUD();
+  }
+
+  function stepOnlineGuest(dt) {
+    const action = readLocalGuestAction();
+    if (action[1] || action[3] || action[4]) sendGuestInput(action);
+    pressed.clear();
+    if (phase === 'playing') {
+      // Predição local instantânea para o jogador do Guest (P2) + extrapolação suave da bola e P1.
+      if (aim?.owner !== players[1]) stepPlayer(players[1], action, dt);
+      players[0].x = clamp(players[0].x + players[0].vx * dt, goalLeft + 21, goalRight - 21);
+      players[0].y = Math.min(floor, players[0].y + players[0].vy * dt);
+      if (!aim) {
+        ball.x = clamp(ball.x + ball.vx * ballTimeScale * dt, goalLeft - radius, goalRight + radius);
+        ball.y = clamp(ball.y + ball.vy * ballTimeScale * dt, radius + 10, floor - radius);
+        ball.angle += ball.spin * ballTimeScale * dt;
+        trailTick += dt * ballTimeScale;
+        if (trailTick >= 1) {
+          trailTick = 0;
+          if (Math.hypot(ball.vx, ball.vy) > 11) trail.unshift([ball.x, ball.y]);
+          else trail.pop();
+          trail.length = Math.min(trail.length, 7);
+        }
+      }
+    }
+  }
+
+  function startGuestMatch(hostLineup) {
+    stopPreview();
+    resultScreen.hidden = true;
+    bracketScreen.hidden = true;
+    overlay.hidden = true;
+    pitch.classList.remove('is-selecting', 'is-bracket');
+    selection[0] = hostLineup[0];
+    selection[1] = hostLineup[1];
+    applyLineup();
+    audio?.unlock();
+    audio?.setInPlay(true);
+    resetPositions(false);
+    players.forEach(p => { p.recharge = 0; p.combo = 0; p.slapCount = 0; p.slapCooldown = 0; p.warned = false; });
+    yellowCards.forEach(card => { card.hidden = true; });
+    clearInput();
+    sparks = [];
+    shake = 0;
+    crowdEnergy = 0;
+    clearCall();
+    clearCelebration();
+    setUrgent(false);
+    goldenGoal = false;
+    score = [0, 0];
+    clock = 60;
+    phase = 'kickoff';
+    netState.seqIn = 0;
+    netState.seqOut = 0;
+    canvas.focus();
+    pause.disabled = true;
+    period.textContent = 'TEMPO DE JOGO';
+    announcement.textContent = 'VAI!';
+    announcement.style.color = '';
+    updateHUD();
+    syncTouchVisibility();
+  }
+
+  function setOnlineUI(text, state = '') {
+    onlineStatus.textContent = text;
+    onlineStatus.dataset.state = state;
+  }
+
+  if (net) {
+    net.on({
+      status(info) {
+        if (info.state === 'connecting') {
+          onlineRoom.hidden = true;
+          setOnlineUI(info.message);
+        } else if (info.state === 'waiting') {
+          $('online-room-code').textContent = info.code;
+          onlineRoom.hidden = false;
+          setOnlineUI(`Sala ${info.code} pronta! Mande o código ou link pro amigo.`);
+        } else if (info.state === 'connected') {
+          $('online-room-code').textContent = info.code;
+          onlineRoom.hidden = false;
+          onlinePing.hidden = false;
+          setOnlineUI(info.role === 'host'
+            ? `Amigo conectado na sala ${info.code}! Escolha seu craque e aperte JOGAR.`
+            : `Conectado na sala ${info.code}! Escolha seu craque (Laranja) e aguarde o Host.`, 'connected');
+          play.disabled = info.role !== 'host';
+          play.firstChild.textContent = info.role === 'host' ? 'JOGAR ONLINE ' : 'AGUARDANDO HOST ';
+          net.send({ t: 'pick', char: selection[info.role === 'host' ? 0 : 1] });
+        } else if (info.state === 'disconnected' || info.state === 'error') {
+          onlinePing.hidden = true;
+          onlineRoom.hidden = true;
+          setOnlineUI(info.message || 'Desconectado.', 'error');
+          if (mode === 'online') {
+            play.disabled = true;
+            play.firstChild.textContent = 'CONECTE UMA SALA ';
+            if (phase !== 'menu') {
+              phase = 'menu';
+              audio?.setInPlay(false);
+              menu('CONEXÃO ENCERRADA', info.message || 'O outro jogador saiu da sala.', 'CONECTE UMA SALA', '●  ONLINE P2P', true);
+              play.disabled = true;
+            }
+          }
+        } else {
+          onlinePing.hidden = true;
+          onlineRoom.hidden = true;
+          setOnlineUI('Crie uma sala ou digite o código de um amigo (P2P direto).');
+          if (mode === 'online') {
+            play.disabled = true;
+            play.firstChild.textContent = 'CONECTE UMA SALA ';
+          }
+        }
+      },
+      ping(ms) {
+        if (ms === null) { onlinePing.hidden = true; return; }
+        onlinePing.hidden = false;
+        onlinePing.textContent = `● P2P ${ms}ms`;
+      },
+      data(msg) {
+        if (msg.t === 'pick') {
+          const remoteSide = net.role === 'host' ? 1 : 0;
+          if (msg.char >= 0 && msg.char < cards.length) {
+            selection[remoteSide] = msg.char;
+            cursors[remoteSide] = msg.char;
+            if (phase === 'menu') applyLineup();
+            updatePicker();
+          }
+        } else if (msg.t === 'start' && net.role === 'guest') {
+          startGuestMatch(msg.lineup);
+        } else if (msg.t === 'in' && net.role === 'host') {
+          if (msg.q <= netState.seqIn) return;
+          netState.seqIn = msg.q;
+          netState.guestIn[0] = clamp(Number(msg.d) || 0, -1, 1);
+          if (msg.j) netState.guestIn[1] = true;
+          netState.guestIn[2] = Boolean(msg.c);
+          if (msg.k) netState.guestIn[3] = msg.k;
+          if (msg.s) netState.guestIn[4] = true;
+        } else if (msg.t === 'slap' && net.role === 'host') {
+          netState.guestSlap = true;
+        } else if (msg.t === 'st' && net.role === 'guest') {
+          applyOnlineState(msg);
+        } else if (msg.t === 'end' && net.role === 'guest') {
+          score = [msg.sc[0], msg.sc[1]];
+          finish(msg.exp !== null && msg.exp !== undefined ? players[msg.exp] : null);
+        }
+      },
+    });
+
+    $('online-create').addEventListener('click', () => net.createRoom());
+    $('online-join-btn').addEventListener('click', () => net.joinRoom(onlineCodeInput.value));
+    $('online-leave').addEventListener('click', () => net.disconnect());
+    $('online-copy').addEventListener('click', async () => {
+      if (!net.code) return;
+      const url = `${location.origin}${location.pathname}?sala=${net.code}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        setOnlineUI(`Link da sala ${net.code} copiado! Mande pro seu amigo.`, 'connected');
+      } catch {
+        setOnlineUI(`Envie este código pro amigo: ${net.code}`, 'connected');
+      }
+    });
+  }
+
   buildTouchControls();
   $('local').title = touchDevice ? 'Esse modo não tem suporte mobile' : '';
 
@@ -1895,13 +2204,21 @@
   resetPositions();
   applyLineup();
   updatePicker();
-  if (touchDevice) setCPU(true);
+  const inviteRoom = new URLSearchParams(location.search).get('sala');
+  if (inviteRoom && net) {
+    setMode('online');
+    onlineCodeInput.value = inviteRoom.toUpperCase().slice(0, 4);
+    net.joinRoom(inviteRoom);
+  } else if (touchDevice) setCPU(true);
+
   let prev = 0, accumulator = 0;
   const step = 1000 / 120;
   function frame(now) {
     if (prev) accumulator += Math.min(67, now - prev);
     prev = now;
     while (accumulator >= step) { update(.5); accumulator -= step; }
+    if (isOnlineHost()) sendOnlineState();
+    else if (isOnlineGuest()) sendGuestInput(readLocalGuestAction());
     render();
     requestAnimationFrame(frame);
   }
